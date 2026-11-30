@@ -1,7 +1,9 @@
 """Module representing an ADT Pulse Site."""
 
 import re
+import asyncio
 import logging
+from http import HTTPStatus
 from time import time
 from asyncio import Task, gather, create_task
 from datetime import datetime
@@ -9,20 +11,36 @@ from datetime import datetime
 from lxml import html
 from typeguard import typechecked
 
-from .util import make_etree, remove_prefix, parse_pulse_datetime
+from .util import make_etree, remove_prefix, is_signed_out_url, parse_pulse_datetime
 from .const import (
+    ADT_ORB_URI,
     ADT_DEVICE_URI,
     ADT_SYSTEM_URI,
     ADT_GATEWAY_URI,
     ADT_HISTORY_URI,
     ADT_GATEWAY_STRING,
+    ADT_REST_SHIFT_URI,
+    ADT_CHANGE_MODE_URI,
+    ADT_REST_CLIENT_URI,
+    ADT_SHIFT_MODE_CHANGE_URI,
+)
+from .modes import (
+    PulseMode,
+    PulseModes,
+    parse_orb_mode,
+    parse_shift_json,
+    parse_mode_dialog,
 )
 from .exceptions import (
+    PulseResponseError,
+    PulseModeChangeError,
+    PulseNotLoggedInError,
     PulseGatewayOfflineError,
     PulseClientConnectionError,
     PulseServerConnectionError,
     PulseServiceTemporarilyUnavailableError,
 )
+from .pulse_rest import PulseRestClient
 from .site_properties import ADTPulseSiteProperties
 from .pulse_connection import PulseConnection
 
@@ -37,6 +55,11 @@ SECURITY_PANEL_NAME = "Security Panel"
 LOGIN_HISTORY_HOURS = 168
 CHANGE_HISTORY_HOURS = 1
 HISTORY_ZONE_RE = re.compile(r"\(Zone (\d+)\)")
+# After a mode switch, re-read the mode this many times, this many seconds
+# apart, before deciding Pulse didn't switch. The portal's orb showed the new
+# mode 2 seconds after the switch.
+MODE_CONFIRM_ATTEMPTS = 5
+MODE_CONFIRM_DELAY = 2.0
 
 
 def _parse_zone_history(tree: html.HtmlElement) -> dict[int, datetime]:
@@ -76,7 +99,11 @@ class ADTPulseSite(ADTPulseSiteProperties):
     """Represents an individual ADT Pulse site."""
 
     __slots__ = (
+        "_available_modes",
+        "_mode",
+        "_mode_lock",
         "_pulse_connection",
+        "_rest",
         "_tripped_zones",
         "_trouble_zones",
         "_zones_without_activity",
@@ -100,6 +127,10 @@ class ADTPulseSite(ADTPulseSiteProperties):
         # zones the orb updated without a last event time, mapped to the
         # hours of history to read for them
         self._zones_without_activity: dict[int, int] = {}
+        self._rest = PulseRestClient(pulse_connection)
+        self._mode: str | None = None
+        self._available_modes: tuple[PulseMode, ...] = ()
+        self._mode_lock = asyncio.Lock()
 
     @typechecked
     async def async_arm_home(self, force_arm: bool = False) -> bool:
@@ -136,6 +167,156 @@ class ADTPulseSite(ADTPulseSiteProperties):
 
         # if we should also update the zone details, force a fresh fetch
         # of data from ADT Pulse
+
+    @property
+    def mode(self) -> str | None:
+        """
+        Return the current Pulse mode, such as "At Home".
+
+        Read from every orb update and from async_update_modes. None until
+        Pulse has shown one.
+        """
+        return self._mode
+
+    @property
+    def modes(self) -> tuple[PulseMode, ...]:
+        """Return the modes the site offers, as of the last async_update_modes."""
+        return self._available_modes
+
+    @typechecked
+    def update_mode_from_etree(self, tree: html.HtmlElement) -> None:
+        """Read the current mode from a parsed orb or summary page."""
+        label, _ = parse_orb_mode(tree)
+        if label is not None:
+            self._mode = label
+
+    async def async_update_modes(self) -> PulseModes:
+        """
+        Read the current mode and the modes on offer from Pulse.
+
+        Uses the portal's REST resource for modes. If Pulse answers that with
+        something pyadtpulse doesn't recognize, reads the current mode from
+        the orb instead and keeps the last known list.
+
+        Returns:
+            PulseModes: the current mode and the modes on offer
+
+        Raises:
+            PulseResponseError: if neither REST nor the orb shows the mode
+            PulseNotLoggedInError: if the portal session has ended
+            PulseClientConnectionError: on a client-side network failure
+            PulseServerConnectionError: on a server error or timeout
+            PulseServiceTemporarilyUnavailableError: on HTTP 429 or 503
+
+        """
+        try:
+            data = await self._rest.async_get_json(
+                f"{ADT_REST_CLIENT_URI}{self.id}{ADT_REST_SHIFT_URI}"
+            )
+            modes = parse_shift_json(data)
+        except PulseResponseError as ex:
+            LOG.warning("Reading the mode from the orb: %s", ex)
+            label, _ = await self._async_read_orb_mode()
+            if label is None:
+                raise
+            modes = PulseModes(label, self._available_modes)
+        if modes.current is not None:
+            self._mode = modes.current
+        self._available_modes = modes.available
+        return modes
+
+    async def _async_read_orb_mode(self) -> tuple[str | None, str | None]:
+        """Fetch the orb and return its mode label and mode dialog sat."""
+        code, text, url = await self._pulse_connection.async_query(
+            ADT_ORB_URI,
+            extra_headers={"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"},
+        )
+        if is_signed_out_url(url):
+            raise PulseNotLoggedInError()
+        tree = make_etree(
+            code, text, url, logging.WARNING, "Could not read the mode from the orb"
+        )
+        if tree is None:
+            return None, None
+        return parse_orb_mode(tree)
+
+    @typechecked
+    async def async_set_mode(self, mode: str) -> None:
+        """
+        Switch the Pulse mode, then check that Pulse switched.
+
+        Does what the portal's mode dialog does: posts the orb's sat to
+        summary/changeMode.jsp, then posts that dialog's form to
+        summary/ShiftModeChangeServ. Pulse answers that with an empty page
+        whatever happens, so the mode is read again until it shows the new
+        one.
+
+        Args:
+            mode (str): the label (such as "Vacation") or ID of a mode in
+                modes
+
+        Raises:
+            ValueError: if the site doesn't offer that mode
+            PulseModeChangeError: if Pulse won't change modes now, or still
+                shows another mode after the switch
+            PulseResponseError: if a page lacks the fields pyadtpulse reads
+            PulseNotLoggedInError: if the portal session has ended
+            PulseClientConnectionError: on a client-side network failure
+            PulseServerConnectionError: on a server error or timeout
+            PulseServiceTemporarilyUnavailableError: on HTTP 429 or 503
+
+        """
+        async with self._mode_lock:
+            modes = await self.async_update_modes()
+            target = modes.find(mode)
+            if target is None:
+                offered = ", ".join(m.label for m in modes.available)
+                raise ValueError(f"Pulse offers no mode {mode!r}; it offers {offered}")
+            if modes.current == target.label:
+                LOG.debug("Pulse mode is already %s", target.label)
+                return
+            if not modes.can_change:
+                raise PulseModeChangeError("Pulse isn't accepting mode changes now")
+            fields, offered_modes = await self._async_open_mode_dialog()
+            dialog_target = next(
+                (m for m in offered_modes if target.id in (m.id, m.label)), None
+            )
+            if dialog_target is None:
+                raise PulseResponseError(f"mode dialog doesn't offer {target.label}")
+            LOG.info("Switching Pulse mode from %s to %s", modes.current, target.label)
+            _, _, url = await self._pulse_connection.async_query(
+                ADT_SHIFT_MODE_CHANGE_URI,
+                method="POST",
+                extra_params={**fields, "pendingShiftMode": dialog_target.id},
+            )
+            if is_signed_out_url(url):
+                raise PulseNotLoggedInError()
+            for _ in range(MODE_CONFIRM_ATTEMPTS):
+                await asyncio.sleep(MODE_CONFIRM_DELAY)
+                modes = await self.async_update_modes()
+                if modes.current == target.label:
+                    LOG.info("Pulse mode is now %s", target.label)
+                    return
+            raise PulseModeChangeError(
+                f"Pulse still shows mode {modes.current} after switching to "
+                f"{target.label}"
+            )
+
+    async def _async_open_mode_dialog(
+        self,
+    ) -> tuple[dict[str, str], tuple[PulseMode, ...]]:
+        """Load the mode dialog with the orb's sat; return its form and modes."""
+        _, sat = await self._async_read_orb_mode()
+        if sat is None:
+            raise PulseResponseError("orb has no mode button sat")
+        code, text, url = await self._pulse_connection.async_query(
+            ADT_CHANGE_MODE_URI, method="POST", extra_params={"sat": sat}
+        )
+        if is_signed_out_url(url):
+            raise PulseNotLoggedInError()
+        if code != HTTPStatus.OK or not text:
+            raise PulseResponseError(f"{ADT_CHANGE_MODE_URI} returned {code}")
+        return parse_mode_dialog(text)
 
     async def _get_device_attributes(self, device_id: str) -> dict[str, str] | None:
         """

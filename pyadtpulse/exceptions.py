@@ -157,3 +157,24 @@ class PulseNotLoggedInError(PulseConnectionError):
     def __init__(self):
         """Initialize Pulse Not logged in error exception."""
         super().__init__("Not logged into Pulse")
+
+
+class PulseResponseError(Exception):
+    """
+    Pulse answered with a response pyadtpulse doesn't recognize.
+
+    For example a REST call that returns no JSON, or a page without the form
+    fields pyadtpulse reads. ADT may have changed the portal.
+    """
+
+    def __init__(self, message: str):
+        """Initialize Pulse response error exception."""
+        super().__init__(f"Unrecognized response from Pulse: {message}")
+
+
+class PulseModeChangeError(Exception):
+    """Pulse didn't change the mode it was asked to change."""
+
+    def __init__(self, message: str):
+        """Initialize Pulse mode change error exception."""
+        super().__init__(message)
