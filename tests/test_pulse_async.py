@@ -1120,6 +1120,9 @@ async def test_login_looped_retries(
     """_login_looped retries transient errors, waiting out Retry-After/lockout."""
     p, _ = adt_pulse_instance
     delay = 0.1
+    # start the clock before the retry deadlines are set: time spent building
+    # them counts toward the wait, so it must count toward what's measured
+    start = time.monotonic()
     login = mocker.patch.object(
         PyADTPulseAsync,
         "async_login",
@@ -1139,7 +1142,6 @@ async def test_login_looped_retries(
         ),
     )
     login_backoff = p._pulse_connection.login_backoff.backoff_count
-    start = time.monotonic()
     await asyncio.wait_for(p._login_looped("test"), 5)
     assert login.await_count == 6
     # the retry-time errors were waited out instead of retried at once
