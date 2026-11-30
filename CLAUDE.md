@@ -44,6 +44,9 @@ working on 3.10: for example, catch `asyncio.TimeoutError` as well as
   portal state.
 - `tests/data_files/`: saved portal HTML pages used as fixtures. `conftest.py`
   mocks the portal with aioresponses.
+- `scripts/capture_to_fixture.py`: turns a raw portal capture (HAR or a
+  scripted-capture directory) into sanitized fixtures and leak-checks them.
+  Usage in `DEVELOPMENT.md`.
 
 ## Things that bite
 

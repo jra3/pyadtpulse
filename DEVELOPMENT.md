@@ -105,6 +105,140 @@ is `3.13.4`, there will be issues.
 
 ---
 
+## 📥 Turning a portal capture into test fixtures
+
+`scripts/capture_to_fixture.py` turns a raw capture of the Pulse portal into sanitized
+fixtures for `tests/data_files/`. It reads a browser HAR file or a directory written by a
+capture script, keeps only the responses you pick, replaces identifying values with dummy
+ones, and runs a leak check before it writes anything.
+
+### Keep raw captures private
+
+A raw capture holds your session cookie, your login and often your password. Keep it out of
+every repository:
+
+```bash
+mkdir -p ~/.local/share/adtpulse-captures && chmod 700 ~/.local/share/adtpulse-captures
+```
+
+Save HAR files and capture directories there. Never commit, attach or paste them. The script
+refuses to read a capture, a secrets file or a mapping file from inside a git checkout, and
+warns when the capture's directory is readable by other users.
+
+### Capture formats
+
+- **HAR**: in the browser's DevTools, Network tab, turn on Preserve log, load the pages, then
+  export the log as HAR, with response bodies.
+- **Scripted capture directory**: one JSON sidecar per response next to the body file it
+  names, for example `0001-summary.meta.json` and `0001-summary.html`:
+
+  ```json
+  {
+    "method": "GET",
+    "url": "https://portal.adtpulse.com/myhome/31.0.0-39/summary/summary.jsp",
+    "status": 200,
+    "timestamp": "2026-11-30T05:12:00Z",
+    "form": null,
+    "body": "0001-summary.html",
+    "content_type": "text/html;charset=UTF-8",
+    "request_headers": {"Cookie": "JSESSIONID=..."},
+    "response_headers": {}
+  }
+  ```
+
+  `method`, `url` (the final URL, so it carries the portal version), `status`, `timestamp`
+  and `body` are required. `form` holds POST fields as an object or a list of
+  `[name, value]` pairs. Headers are optional but help: they never reach a fixture, and the
+  script reads cookie and token values from them so the leak check knows to look for them.
+  Any `*.json` holding an object with `method` and `url` counts as a sidecar.
+
+### Workflow
+
+List what the capture holds. This prints paths and query parameter names, never values:
+
+```bash
+uv run python scripts/capture_to_fixture.py list ~/.local/share/adtpulse-captures/history.har
+```
+
+Write the fixtures you need. `--pick` takes a path (the part after `/myhome/<version>`, or
+its tail) and a file name; add `@N` when the path matches more than one entry, or give the
+entry's index from `list`:
+
+```bash
+uv run python scripts/capture_to_fixture.py extract \
+    ~/.local/share/adtpulse-captures/history.har \
+    --secrets ~/.local/share/adtpulse-captures/secrets.json \
+    --map ~/.local/share/adtpulse-captures/mapping.json \
+    --pick history/history.jsp=history.html \
+    --pick summary/summary.jsp@1=summary.html \
+    --pick 14=alarm_history.html
+```
+
+Fixtures go to `tests/data_files/` (`--out` changes that); an existing file is overwritten
+only with `--force`. Each HTML fixture starts with a comment giving the portal version (from
+the request URL), the capture date, the request (method, path and sanitized query), the
+POST field names (never their values) and the status. A JSON or other non-HTML fixture gets
+that text in a `<name>.meta.txt` file beside it.
+
+The run prints what it replaced, by kind and dummy, never the real values. If the leak check
+finds a real value left in any output, it lists the file, line and kind, and writes nothing.
+
+### What gets replaced
+
+Found automatically, each real value getting one dummy for the whole run:
+
+| Kind | Dummy |
+|---|---|
+| UUIDs (`sat`, `globalSAToken`, other IDs) | `00000000-0000-4000-8000-000000000001` |
+| Site and network IDs (`networkid`) | `100000za000001` |
+| Email addresses | `user1@example.com` |
+| IPv4 addresses | `192.0.2.1` (RFC 5737 ranges) |
+| MAC addresses | `02:00:00:00:00:01` |
+| Phone numbers | `555-555-0101` |
+| Serial numbers after a "Serial Number" label | `SN00000000001` |
+| Session IDs and tokens | `REDACTEDTOKEN0001` |
+| The site name (page title, location) | `Test Site` |
+| The signed-in user's name (welcome line, history) | `Test User` |
+| Sensitive form fields (login, password, fingerprint) | `redacted-1` |
+
+Cookie, `Authorization` and token headers never reach a fixture. Their values, and the
+values of sensitive form fields and query parameters, are also hunted for in bodies.
+Netmasks, loopback addresses and dotted firmware versions (`Firmware Version: 9.4.0.32`) are
+kept.
+
+No pattern finds a street address, a family member's name or a zone named after someone's
+room. List those in a secrets file, a JSON object of real value to dummy (`null` picks a
+dummy for you), kept with the capture:
+
+```json
+{"42 Elm Street": "1 Example Road", "Emma's Room": "Bedroom", "Jordan": null}
+```
+
+Secrets-file values match regardless of case. Every value is also replaced in its HTML-escaped,
+URL-encoded, JSON-escaped and base64 forms, and inside base64 tokens (the history page
+base64-encodes zone names).
+
+`--map` keeps the real-to-dummy mapping in a file so later captures reuse the same dummies.
+It holds the real values, so it lives with the captures (the script writes it mode 600).
+
+### Before committing
+
+Check fixtures again after any hand edit, and review the diff:
+
+```bash
+uv run python scripts/capture_to_fixture.py check tests/data_files/history.html \
+    --secrets ~/.local/share/adtpulse-captures/secrets.json \
+    --map ~/.local/share/adtpulse-captures/mapping.json
+git diff tests/data_files/
+```
+
+`check` exits non-zero if a known real value, or anything real-looking that no mapping
+covers (an email outside `example.com`, an address outside the documentation ranges, a
+UUID that isn't a dummy), is in the files. Older fixtures in `tests/data_files/` predate
+this script and fail it.
+
+---
+
 ## 🚀 Releasing
 
 Releases are automatic. Every push to `master` runs `.github/workflows/pypi-publish.yml`,
