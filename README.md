@@ -93,8 +93,15 @@ asyncio.run(main())
 - `site.alarm_control_panel.status` is one of `"off"`, `"away"`, `"stay"`, `"night"`,
   `"arming"`, `"disarming"` or `"unknown"`. The panel also has `is_disarmed`, `is_away`,
   `is_home`, `is_armed_night`, `is_force_armed`, `is_arming` and `is_disarming`.
+- `site.alarm_control_panel.changed_by` says who last armed or disarmed, as ADT's event
+  history names them: a portal user's name, or a keypad code's label such as
+  `"Master access code 2"`. `changed_at` is when, in seconds since the epoch. Both are
+  `None` until known, including after an arm state change until ADT's history shows it.
+  They're read from the history page (`history/history.jsp`, checked on portal
+  30.0.0-61): the past week at login, then the past hour after each arm state change, so
+  updates that don't change the arm state cost no extra request.
 - `async_wait_for_update()` waits until ADT reports a change and returns whether the alarm state
-  changed, plus the ids of the zones that did. It raises the error the background tasks
+  (or who last changed it) changed, plus the ids of the zones that did. It raises the error the background tasks
   hit, for example `PulseGatewayOfflineError` or `PulseNotLoggedInError`; call
   `async_login()` again after a `PulseNotLoggedInError`.
 - `adt.is_connected` says whether the client currently has a working session.

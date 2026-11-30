@@ -52,6 +52,8 @@ class ADTPulseAlarmPanel:
     online: bool = True
     _is_force_armed: bool = False
     _last_arm_disarm: int = field(default_factory=lambda: int(time()))
+    _changed_by: str | None = None
+    _changed_at: int | None = None
 
     @property
     def status(self) -> str:
@@ -164,6 +166,47 @@ class ADTPulseAlarmPanel:
 
         """
         return self._last_arm_disarm
+
+    @property
+    def changed_by(self) -> str | None:
+        """
+        Return who last armed or disarmed the system, as ADT's history names them.
+
+        A portal user shows as their name, a keypad user as the code's label,
+        such as "Master access code 2". Read from the history page at login
+        and after each arm state change; None until ADT's history shows the
+        change.
+
+        Returns:
+            str | None: who made the last change, or None if unknown
+
+        """
+        return self._changed_by
+
+    @property
+    def changed_at(self) -> int | None:
+        """
+        Return when the system was last armed or disarmed, from ADT's history.
+
+        Returns:
+            int | None: the time of the last change, in seconds since the epoch,
+                or None if unknown
+
+        """
+        return self._changed_at
+
+    @typechecked
+    def set_last_change(self, changed_by: str | None, changed_at: int | None) -> None:
+        """
+        Record who last armed or disarmed the system, and when.
+
+        Args:
+            changed_by (str | None): who made the change, as ADT's history names them
+            changed_at (int | None): when, in seconds since the epoch
+
+        """
+        self._changed_by = changed_by
+        self._changed_at = changed_at
 
     @typechecked
     async def _arm(

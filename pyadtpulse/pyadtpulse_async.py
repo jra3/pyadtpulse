@@ -53,7 +53,7 @@ class PulseUpdate(NamedTuple):
     """What changed, as returned by PyADTPulseAsync.async_wait_for_update()."""
 
     alarm_changed: bool
-    """True if the alarm panel's status changed."""
+    """True if the alarm panel's status, changed_by or changed_at changed."""
     updated_zones: set[int]
     """Ids of the zones whose state or status changed."""
 
@@ -153,9 +153,9 @@ class PyADTPulseAsync:
             await self._initialize_sites(tree)
             if self._site is None:
                 raise RuntimeError("pyadtpulse could not retrieve site")
-        self._site.alarm_control_panel.update_alarm_from_etree(tree)
+        self._site.update_alarm_from_etree(tree)
         updated_zones = self._site.update_zone_from_etree(tree)
-        updated_zones |= await self._site.async_update_zone_activity()
+        updated_zones |= await self._site.async_update_from_history()
         self._updated_zones.update(updated_zones)
         if self._pulse_connection.detailed_debug_logging:
             LOG.debug(
@@ -839,7 +839,8 @@ class PyADTPulseAsync:
         signals an update
 
         Returns:
-            PulseUpdate: whether the alarm status changed, and the ids of the
+            PulseUpdate: whether the alarm status (or who last changed it)
+                changed, and the ids of the
                 zones that were updated. It is a named tuple, so
                 ``alarm_changed, zones = await pulse.async_wait_for_update()`` works.
 
@@ -862,7 +863,8 @@ class PyADTPulseAsync:
                 coro, name=f"{SYNC_CHECK_TASK_NAME}: Async session"
             )
             await asyncio.sleep(0)
-        old_alarm_status = self.site.alarm_control_panel.status
+        panel = self.site.alarm_control_panel
+        old_alarm = (panel.status, panel.changed_by, panel.changed_at)
         await self._pulse_properties.updates_exist.wait()
         self._pulse_properties.updates_exist.clear()
         curr_exception = self._update_exception
@@ -872,7 +874,8 @@ class PyADTPulseAsync:
         updated_zones = self._updated_zones
         self._updated_zones = set()
         return PulseUpdate(
-            self.site.alarm_control_panel.status != old_alarm_status, updated_zones
+            (panel.status, panel.changed_by, panel.changed_at) != old_alarm,
+            updated_zones,
         )
 
     @property

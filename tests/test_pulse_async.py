@@ -1120,6 +1120,9 @@ async def test_login_looped_retries(
     """_login_looped retries transient errors, waiting out Retry-After/lockout."""
     p, _ = adt_pulse_instance
     delay = 0.1
+    # start the clock before the retry deadlines are set: time spent building
+    # them counts toward the wait, so it must count toward what's measured
+    start = time.monotonic()
     login = mocker.patch.object(
         PyADTPulseAsync,
         "async_login",
@@ -1139,7 +1142,6 @@ async def test_login_looped_retries(
         ),
     )
     login_backoff = p._pulse_connection.login_backoff.backoff_count
-    start = time.monotonic()
     await asyncio.wait_for(p._login_looped("test"), 5)
     assert login.await_count == 6
     # the retry-time errors were waited out instead of retried at once
@@ -1263,6 +1265,35 @@ async def test_wait_for_update_returns_pulse_update(
     assert update.updated_zones == {1}
     alarm_changed, zones = update
     assert (alarm_changed, zones) == (False, {1})
+
+
+@pytest.mark.asyncio
+async def test_wait_for_update_reports_changed_by(
+    adt_pulse_instance: tuple[PyADTPulseAsync, Any],
+):
+    """Learning who changed the alarm counts as an alarm change, status or not."""
+    p, _ = adt_pulse_instance
+    status = p.site.alarm_control_panel.status
+    idle = asyncio.Event()
+
+    async def fake_sync_check() -> None:
+        # wait until async_wait_for_update has noted the old state and blocks
+        while not p._pulse_properties.updates_exist._waiters:
+            await asyncio.sleep(0)
+        # history names who made the change one update after the orb showed it
+        p.site.alarm_control_panel.set_last_change("Master access code 2", 1)
+        p._pulse_properties.updates_exist.set()
+        await idle.wait()
+
+    p._sync_task = asyncio.create_task(fake_sync_check())
+    try:
+        update = await asyncio.wait_for(p.async_wait_for_update(), 5)
+    finally:
+        idle.set()
+        await p._sync_task
+        p._sync_task = None
+    assert p.site.alarm_control_panel.status == status
+    assert update.alarm_changed is True
 
 
 @pytest.mark.asyncio

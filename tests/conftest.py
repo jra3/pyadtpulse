@@ -30,6 +30,7 @@ from pyadtpulse.const import (
     ADT_LOGOUT_URI,
     ADT_SYSTEM_URI,
     ADT_GATEWAY_URI,
+    ADT_HISTORY_URI,
     ADT_SUMMARY_URI,
     ADT_MFA_FAIL_URI,
     DEFAULT_API_HOST,
@@ -169,14 +170,28 @@ def extract_ids_from_data_directory() -> list[str]:
 
 @pytest.fixture
 def mocked_server_responses(
+    request: pytest.FixtureRequest,
     get_mocked_mapped_static_responses: dict[str, str],
     read_file,
     get_mocked_url,
     extract_ids_from_data_directory: list[str],
 ) -> Generator[aioresponses, Any]:
-    """Fixture to get the test mapped responses."""
+    """
+    Fixture to get the test mapped responses.
+
+    Login reads the history page, so it's served too, with any query string.
+    Tests that serve their own history page are marked own_history: the first
+    matching response wins, so this one would hide theirs.
+    """
     static_responses = get_mocked_mapped_static_responses
     with aioresponses() as responses:
+        if request.node.get_closest_marker("own_history") is None:
+            responses.get(
+                re.compile(re.escape(get_mocked_url(ADT_HISTORY_URI)) + r"(\?.*)?$"),
+                body=read_file("history.html"),
+                content_type="text/html",
+                repeat=True,
+            )
         for url, file_name in static_responses.items():
             responses.get(
                 url, body=read_file(file_name), content_type="text/html", repeat=True

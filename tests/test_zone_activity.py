@@ -14,6 +14,8 @@ from pyadtpulse.const import ADT_HISTORY_URI
 from pyadtpulse.pulse_connection import PulseConnection
 from pyadtpulse.pyadtpulse_async import PyADTPulseAsync
 
+pytestmark = pytest.mark.own_history
+
 NOW = "2026-11-25 22:00:00"
 
 
@@ -191,13 +193,21 @@ async def test_history_failure_keeps_previous_times(
 
 
 @pytest.mark.asyncio
-async def test_orb_with_last_event_skips_history(
+async def test_orb_with_last_event_reads_history_only_at_login(
     mocked_server_responses: aioresponses,
     get_mocked_url: Callable[..., str],
     read_file: Callable[..., str],
     mocker,
 ):
-    """Portals that still send the time in the orb need no history request."""
+    """
+    Portals that still send the time in the orb read history only at login.
+
+    The zones keep the orb's time; the one history request at login is for
+    who last armed or disarmed, and updates that change nothing make none.
+    """
+    mocked_server_responses.get(
+        history_url(get_mocked_url), body=read_file("history.html"), repeat=True
+    )
     p = PyADTPulseAsync("testuser@example.com", "testpassword", "testfingerprint")
 
     async def login_query() -> html.HtmlElement:
@@ -207,12 +217,18 @@ async def test_orb_with_last_event_skips_history(
     mocker.patch.object(
         PulseConnection, "async_do_login_query", new=AsyncMock(side_effect=login_query)
     )
+    mocked_server_responses.get(
+        re.compile(re.escape(get_mocked_url("/ajax/orb.jsp")) + r"(\?.*)?$"),
+        body=read_file("orb.html"),
+        repeat=True,
+    )
     with freeze_time(NOW):
         await p.async_login()
+        assert await p.async_update()
     try:
         assert p.site.zones_as_dict[11].last_activity_timestamp == local_ts(
             "2026-11-25 19:12"
         )
-        assert history_time_filters(mocked_server_responses) == []
+        assert history_time_filters(mocked_server_responses) == ["168"]
     finally:
         await stop(p)
