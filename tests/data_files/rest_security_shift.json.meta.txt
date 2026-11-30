@@ -1,0 +1,3 @@
+Captured from the ADT Pulse portal, version 30.0.0-61, on 2026-11-30.
+Request: GET /rest/adt/client/100000za000001/security/shift -> 200
+Sanitized by scripts/capture_to_fixture.py: names, addresses, IDs and tokens are dummy values.

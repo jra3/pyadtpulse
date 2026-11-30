@@ -154,6 +154,7 @@ class PyADTPulseAsync:
             if self._site is None:
                 raise RuntimeError("pyadtpulse could not retrieve site")
         self._site.alarm_control_panel.update_alarm_from_etree(tree)
+        self._site.update_mode_from_etree(tree)
         updated_zones = self._site.update_zone_from_etree(tree)
         updated_zones |= await self._site.async_update_zone_activity()
         self._updated_zones.update(updated_zones)
@@ -206,6 +207,7 @@ class PyADTPulseAsync:
                     if new_site.alarm_control_panel.status == ADT_ALARM_UNKNOWN:
                         new_site.gateway.is_online = False
                     new_site.update_zone_from_etree(tree)
+                    new_site.update_mode_from_etree(tree)
                     self._site = new_site
                     if self._pulse_connection.detailed_debug_logging:
                         LOG.debug(

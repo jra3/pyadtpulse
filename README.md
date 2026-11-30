@@ -111,6 +111,27 @@ await site.async_arm_away(force_arm=True)  # arm even with open zones
 
 Each returns `True` if ADT accepted the command.
 
+### Modes
+
+Pulse modes ("At Home", "Vacation", ...) choose which Pulse rules and schedules run;
+they don't arm the panel. Each account has its own list, so read it before switching:
+
+```python
+modes = await site.async_update_modes()
+print(modes.current, [m.label for m in modes.available])
+await site.async_set_mode("Vacation")  # a label, or an id like "shiftModes/shiftName5"
+print(site.mode)  # also kept current by every update
+```
+
+`async_set_mode()` returns once Pulse shows the new mode. It raises `ValueError` for a
+mode the site doesn't offer and `PulseModeChangeError` if Pulse doesn't switch.
+`PulseResponseError` means a portal page or response didn't look as expected.
+
+Reading modes uses the portal's REST resource
+(`rest/adt/client/<network id>/security/shift`), with a token pyadtpulse gets from
+`myaccount/GetAuthToken` and renews by itself. If that fails, the current mode comes from
+the orb.
+
 ## Verification code (MFA) login
 
 ADT trusts a device by its fingerprint. The first login with a fingerprint ADT doesn't

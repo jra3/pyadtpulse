@@ -579,6 +579,16 @@ class PulseConnection(PulseQueryManager):
         )
 
     @property
+    def username(self) -> str:
+        """Return the Pulse username, which REST calls send as X-login."""
+        return self._authentication_properties.username
+
+    @property
+    def last_login_time(self) -> int:
+        """Return the time of the last successful login, in seconds since the epoch."""
+        return self._authentication_properties.last_login_time
+
+    @property
     def login_backoff(self) -> PulseBackoff:
         """Return backoff object."""
         return self._login_backoff

@@ -3,10 +3,12 @@
 import asyncio
 from http import HTTPStatus
 from time import time
+from typing import NamedTuple
 from asyncio import wait_for
 from logging import getLogger
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+from collections.abc import Mapping, Collection
 
 from lxml import html
 from yarl import URL
@@ -65,6 +67,15 @@ def _redact_params(params: dict[str, str] | None) -> dict[str, str] | None:
         key: REDACTED_VALUE if key in REDACTED_PARAMS else value
         for key, value in params.items()
     }
+
+
+class PulseQueryResult(NamedTuple):
+    """A Pulse response: status, body, final URL and headers."""
+
+    status: int
+    text: str | None
+    url: URL | None
+    headers: Mapping[str, str]
 
 
 class PulseQueryManager:
@@ -203,7 +214,7 @@ class PulseQueryManager:
         raise PulseClientConnectionError(str(e), self._connection_status.get_backoff())
 
     @typechecked
-    async def async_query(  # noqa: PLR0912, PLR0915
+    async def async_query(
         self,
         uri: str,
         method: str = "GET",
@@ -214,6 +225,37 @@ class PulseQueryManager:
     ) -> tuple[int, str | None, URL | None]:
         """
         Query ADT Pulse async.
+
+        Same as async_query_with_headers, without the response headers.
+
+        Returns:
+            tuple with integer return code, optional response text, and optional URL of
+            response
+
+        """
+        result = await self.async_query_with_headers(
+            uri,
+            method,
+            extra_params,
+            extra_headers,
+            timeout,
+            requires_authentication,
+        )
+        return (result.status, result.text, result.url)
+
+    @typechecked
+    async def async_query_with_headers(  # noqa: PLR0912, PLR0915
+        self,
+        uri: str,
+        method: str = "GET",
+        extra_params: dict[str, str] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        timeout: int | float = DEFAULT_QUERY_TIMEOUT,
+        requires_authentication: bool = True,
+        accepted_errors: Collection[int] = (),
+    ) -> PulseQueryResult:
+        """
+        Query ADT Pulse async, returning the response headers too.
 
         Args:
             uri (str): URI to query
@@ -230,10 +272,14 @@ class PulseQueryManager:
                                                     Defaults to True.
                                                     If true and authenticated flag not
                                                     set, will wait for flag to be set.
+            accepted_errors (Collection[int], optional): error statuses to return
+                                                    to the caller instead of
+                                                    raising, such as 401 for a REST
+                                                    call whose token expired.
 
         Returns:
-            tuple with integer return code, optional response text, and optional URL of
-            response
+            PulseQueryResult: status, optional response text, optional URL of the
+            response, and the response headers
 
         Raises:
             PulseClientConnectionError: If the client cannot connect
@@ -280,6 +326,7 @@ class PulseQueryManager:
             None,
             None,
         )
+        response_headers: Mapping[str, str] = {}
         query_backoff = PulseBackoff(
             f"Query:{method} {uri}",
             self._connection_status.get_backoff().initial_backoff_interval,
@@ -331,6 +378,9 @@ class PulseQueryManager:
                     timeout=ClientTimeout(total=float(timeout)),
                 ) as response:
                     return_value = await self._handle_query_response(response)
+                    response_headers = response.headers.copy()
+                    if return_value[0] in accepted_errors:
+                        break
                     if return_value[0] in RECOVERABLE_ERRORS:
                         LOG.debug(
                             "query returned recoverable error code %s: %s,"
@@ -384,7 +434,9 @@ class PulseQueryManager:
                 continue
         # success
         self._connection_status.get_backoff().reset_backoff()
-        return (return_value[0], return_value[1], return_value[2])
+        return PulseQueryResult(
+            return_value[0], return_value[1], return_value[2], response_headers
+        )
 
     async def async_query_orb(
         self, level: int, error_message: str

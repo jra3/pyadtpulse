@@ -63,6 +63,14 @@ ADT_ARM_DISARM_URI = "/quickcontrol/armDisarm.jsp"
 
 ADT_SYSTEM_SETTINGS = "/system/settings.jsp"
 
+# Modes ("shift" in the portal's URLs)
+ADT_CHANGE_MODE_URI = "/summary/changeMode.jsp"
+ADT_SHIFT_MODE_CHANGE_URI = "/summary/ShiftModeChangeServ"
+# REST: the network id goes between the two parts
+ADT_REST_CLIENT_URI = "/rest/adt/client/"
+ADT_REST_SHIFT_URI = "/security/shift"
+ADT_GET_AUTH_TOKEN_URI = "/myaccount/GetAuthToken"  # noqa: S105 (a URI)
+
 ADT_HTTP_BACKGROUND_URIS = (ADT_ORB_URI, ADT_SYNC_CHECK_URI)
 STATE_OK = "OK"
 STATE_ONLINE = "Online"
