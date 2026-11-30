@@ -15,7 +15,7 @@ import base64
 import binascii
 import importlib.util
 from pathlib import Path
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, unquote, quote_plus
 
 import pytest
 
@@ -53,6 +53,19 @@ P = {
 # Kept as is: a dotted firmware version is not an IP address.
 FIRMWARE = "9.4.0.32"
 
+# Values that appear only in an encoded form, glued to the text before them
+# (sat%3D<uuid>, sat\u003d<uuid>), so no pattern sees a word boundary. None of
+# them is in a form field, a query or a header: only detection can find them.
+E = {
+    "sat_urlenc": "c4e1a2b3-5d6f-4a7b-9c8d-0e1f2a3b4c5d",
+    "sat_urlenc_digit": "3a9f0c12-7b4e-4d21-8f6a-9b0c1d2e3f40",
+    "sat_entity": "e8d7c6b5-a4f3-4e2d-9c1b-0a9f8e7d6c5b",
+    "sat_json": "f0e1d2c3-b4a5-4968-8776-655443322110",
+    "sat_double": "d1c2b3a4-9586-4776-8695-a4b3c2d1e0f9",
+    "email_urlenc": "hidden.owner@encodedmail.test",
+    "networkid_glued": "987654cd123456",
+}
+
 SECRETS_FILE = {P["street"]: "1 Example Road", P["zone"]: "Bedroom Window"}
 
 
@@ -66,6 +79,61 @@ def encodings(value: str) -> set[str]:
         quote_plus(value, safe=""),
         base64.b64encode(value.encode()).decode(),
     }
+
+
+def decoded(text: str) -> str:
+    """Undo URL, HTML-entity and JSON escapes, however deeply nested."""
+    for _ in range(4):
+        before = text
+        text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
+        text = html.unescape(unquote(text.replace("\\/", "/")))
+        if text == before:
+            break
+    return text
+
+
+def entities(value: str) -> str:
+    """Every character as a decimal HTML entity."""
+    return "".join(f"&#{ord(c)};" for c in value)
+
+
+def json_escaped(value: str) -> str:
+    """Every non-alphanumeric character as a JSON unicode escape (Gson style)."""
+    return "".join(c if c.isalnum() else f"\\u{ord(c):04x}" for c in value)
+
+
+def modes_body() -> str:
+    """A modes page holding planted values URL-encoded, entity-encoded and glued."""
+    onclick = quote(
+        f"href=rest/adt/mode&sat={E['sat_urlenc']}&nw={E['networkid_glued']}", safe=""
+    )
+    return f"""<!DOCTYPE html>
+<html><head><title>ADT Pulse(TM) Interactive Solutions - Modes - {html.escape(P["site"])}</title></head>
+<body>
+<a href="changeMode.jsp?mode=2&amp;sat={E["sat_entity"]}&amp;networkid={P["networkid"]}">Away</a>
+<input type="button" onclick="openDialog('summary/ShiftModeChangeServ?{onclick}')"/>
+<input type="button" onclick="openDialog('x.jsp?a%3D1%26sat%3D{E["sat_urlenc_digit"]}%26nw%3D{P["networkid"]}')"/>
+<a href="contact.jsp?to={quote(E["email_urlenc"], safe="")}&amp;phone={quote(P["phone"], safe="")}">Contact</a>
+<a href="go.jsp?r={quote(quote(f"sat={E['sat_double']}&addr={P['street']}", safe=""), safe="")}">Go</a>
+<a href="go.jsp?site={quote_plus(P["site"])}&amp;email={quote(P["email"])}">Site</a>
+<p>{entities(P["person"])} at {entities(P["email"])}</p>
+<p>{P["site"].replace("&", "&#38;")}</p>
+<p>{P["email"].replace("@", "&#x40;")}</p>
+</body></html>
+"""
+
+
+def modes_json_body() -> str:
+    """A JSON response with Gson-style escapes and escaped slashes."""
+    url = f"rest/adt/mode?sat={E['sat_json']}&networkid={P['networkid']}"
+    return (
+        "{"
+        f'"href":"{json_escaped(url)}",'
+        f'"link":"{url.replace("/", chr(92) + "/")}",'
+        f'"zone":"{json_escaped(P["zone"])}",'
+        f'"contact":"{json_escaped(P["email"])}"'
+        "}"
+    )
 
 
 def summary_body() -> str:
@@ -170,6 +238,20 @@ def entries() -> list[dict]:
             "body": f"<html><body>{P['unpicked']}</body></html>",
             "content_type": "text/html",
         },
+        {
+            "method": "GET",
+            "url": f"{BASE}/system/modes.jsp",
+            "status": 200,
+            "body": modes_body(),
+            "content_type": "text/html",
+        },
+        {
+            "method": "GET",
+            "url": f"{BASE}/ajax/modes.json",
+            "status": 200,
+            "body": modes_json_body(),
+            "content_type": "application/json",
+        },
     ]
 
 
@@ -259,6 +341,9 @@ PICKS = [
 ]
 
 
+ENCODED_PICKS = ["system/modes.jsp=modes_planted.html", "ajax/modes.json=modes.json"]
+
+
 @pytest.fixture
 def private(tmp_path: Path) -> Path:
     """A private directory (mode 700) holding the secrets file."""
@@ -268,11 +353,13 @@ def private(tmp_path: Path) -> Path:
     return d
 
 
-def extract(capture: Path, private: Path, out: Path, *extra: str) -> int:
+def extract(
+    capture: Path, private: Path, out: Path, *extra: str, picks: list[str] = PICKS
+) -> int:
     """Run `extract` on a capture with the standard picks."""
     argv = ["extract", str(capture), "--out", str(out)]
     argv += ["--secrets", str(private / "secrets.json")]
-    for pick in PICKS:
+    for pick in picks:
         argv += ["--pick", pick]
     return ctf.main(argv + list(extra))
 
@@ -475,3 +562,124 @@ def test_existing_fixture_needs_force(private: Path, tmp_path: Path):
     with pytest.raises(SystemExit, match="already exist"):
         extract(har, private, out)
     assert extract(har, private, out, "--force") == 0
+
+
+def test_glued_url_encoded_sat_is_replaced_and_caught():
+    """sat%3D<uuid> (the Modes dialog's form) is replaced, and caught if left."""
+    sat = E["sat_urlenc"]
+    text = f"href%3Drest%26sat%3D{sat}%26x%3D1"
+    assert ctf.find_leaks({"f": text}, ctf.Mapping()), "leak check missed it"
+    mapping = ctf.Mapping()
+    cleaned = ctf.Sanitizer(mapping).clean(text)
+    assert sat not in cleaned
+    assert cleaned == f"href%3Drest%26sat%3D{mapping.values[sat][1]}%26x%3D1"
+
+
+def test_glued_json_escaped_sat_is_replaced_and_caught():
+    """A sat after a JSON-escaped `=`, as Gson writes it, is replaced and caught."""
+    sat = E["sat_json"]
+    text = f'{{"u":"a?sat\\u003d{sat}\\u0026b\\u003d1"}}'
+    assert ctf.find_leaks({"f": text}, ctf.Mapping()), "leak check missed it"
+    mapping = ctf.Mapping()
+    cleaned = ctf.Sanitizer(mapping).clean(text)
+    assert sat not in cleaned
+    assert json.loads(cleaned)["u"] == f"a?sat={mapping.values[sat][1]}&b=1"
+
+
+def test_encoded_secrets_are_replaced_in_every_form(private: Path, tmp_path: Path):
+    """Planted values URL-encoded, entity-encoded or JSON-escaped are all replaced."""
+    out = tmp_path / "out"
+    mapfile = private / "map.json"
+    assert (
+        extract(
+            write_har(private), private, out, "--map", str(mapfile), picks=ENCODED_PICKS
+        )
+        == 0
+    )
+    outputs = read_outputs(out)
+    assert set(outputs) == {"modes_planted.html", "modes.json", "modes.json.meta.txt"}
+    for fname, text in outputs.items():
+        plain = decoded(text)
+        for name, value in {**P, **E}.items():
+            for form in encodings(value):
+                assert form not in text, f"{name} left in {fname}"
+            assert value.lower() not in plain.lower(), f"{name} left encoded in {fname}"
+    # Each value is replaced by its dummy in the same encoding, so links still work.
+    mapping = ctf.Mapping()
+    mapping.load(mapfile)
+    dummy = {
+        name: mapping.values[value][1]
+        for name, value in {**P, **E}.items()
+        if value in mapping.values
+    }
+    page = outputs["modes_planted.html"]
+    assert f"sat%3D{dummy['sat_urlenc']}" in page
+    assert f"sat%3D{dummy['sat_urlenc_digit']}" in page
+    assert f"&amp;sat={dummy['sat_entity']}&amp;" in page
+    assert f"to={quote(dummy['email_urlenc'], safe='')}&amp;" in page
+    assert f"sat%253D{dummy['sat_double']}" in page
+    data = json.loads(outputs["modes.json"])
+    assert (
+        data["href"]
+        == f"rest/adt/mode?sat={dummy['sat_json']}&networkid={dummy['networkid']}"
+    )
+    assert data["link"] == data["href"]
+    assert data["zone"] == "Bedroom Window"
+    assert data["contact"] == dummy["email"]
+
+
+@pytest.mark.parametrize(
+    "planted",
+    [
+        pytest.param(f"sat%3D{P['sat']}", id="sat-after-%3D"),
+        pytest.param(f"%26sat%3D{P['sat']}%26", id="sat-between-%26"),
+        pytest.param(f"a%3D1%26nw%3D{P['networkid']}", id="networkid-after-%3D"),
+        pytest.param(f"?x=1&amp;sat={P['sat']}", id="sat-after-&amp;"),
+        pytest.param(f"sat\\u003d{P['sat']}", id="sat-json-escaped"),
+        pytest.param("".join(f"%{ord(c):02X}" for c in P["sat"]), id="sat-all-percent"),
+        pytest.param(f"to%3D{quote(P['email'], safe='')}", id="email-percent"),
+        pytest.param(entities(P["email"]), id="email-entities"),
+        pytest.param(P["email"].replace("@", "&#x40;"), id="email-hex-entity"),
+        pytest.param(json_escaped(P["email"]), id="email-json-escaped"),
+        pytest.param(P["site"].replace("&", "&#38;"), id="site-numeric-entity"),
+        pytest.param(
+            quote(quote(P["street"], safe=""), safe=""), id="street-double-percent"
+        ),
+        pytest.param(json_escaped(P["zone"]), id="zone-json-escaped"),
+        pytest.param(
+            f"onclick=\"go('a.jsp?b=1&amp;sat={P['sat']}')\"", id="sat-in-onclick"
+        ),
+        pytest.param(
+            f'href="a.jsp?networkid={P["networkid"]}"', id="networkid-in-href"
+        ),
+    ],
+)
+def test_leak_check_finds_known_values_in_any_encoding(
+    planted: str, private: Path, tmp_path: Path
+):
+    """`check` fails on a mapped value put back URL-, entity- or JSON-encoded."""
+    out = tmp_path / "out"
+    mapfile = private / "map.json"
+    assert extract(write_har(private), private, out, "--map", str(mapfile)) == 0
+    check = ["check", "--map", str(mapfile), "--secrets", str(private / "secrets.json")]
+    gateway = out / "gateway_planted.html"
+    assert ctf.main([*check, str(gateway)]) == 0
+    gateway.write_text(gateway.read_text() + planted)
+    assert ctf.main([*check, str(gateway)]) == 1
+
+
+@pytest.mark.parametrize(
+    "planted",
+    [
+        pytest.param("sat%3D5e4d3c2b-1a09-4f8e-a7d6-c5b4a3928170", id="uuid-after-%3D"),
+        pytest.param("x%3D1%26nw%3D555555zz666666", id="networkid-after-%3D"),
+        pytest.param("to%3Dnew.person%40realmail.test", id="email-percent"),
+        pytest.param("sat\\u003d5e4d3c2b-1a09-4f8e-a7d6-c5b4a3928170", id="uuid-json"),
+        pytest.param("new.person&#64;realmail.test", id="email-entity"),
+    ],
+)
+def test_leak_check_finds_unmapped_values_in_any_encoding(planted: str, tmp_path: Path):
+    """Real-looking values nobody mapped are caught when encoded or glued."""
+    fixture = tmp_path / "f.html"
+    fixture.write_text(f"<p>{planted}</p>")
+    assert ctf.main(["check", str(fixture)]) == 1

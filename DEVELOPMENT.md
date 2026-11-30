@@ -214,9 +214,12 @@ dummy for you), kept with the capture:
 {"42 Elm Street": "1 Example Road", "Emma's Room": "Bedroom", "Jordan": null}
 ```
 
-Secrets-file values match regardless of case. Every value is also replaced in its HTML-escaped,
-URL-encoded, JSON-escaped and base64 forms, and inside base64 tokens (the history page
-base64-encodes zone names).
+Secrets-file values match regardless of case. Every value is also replaced when the page
+writes it URL-encoded (once or twice), as HTML entities or JSON/JavaScript-escaped, in any
+mix, and glued to an escape before it (`sat%3D<uuid>`, `sat\u003d<uuid>`). The dummy is
+written in the same encoding. Base64 forms and values inside base64 tokens are replaced too
+(the history page base64-encodes zone names). The leak check looks for every real value in
+all of these forms, and also runs its patterns on a fully decoded copy of each fixture.
 
 `--map` keeps the real-to-dummy mapping in a file so later captures reuse the same dummies.
 It holds the real values, so it lives with the captures (the script writes it mode 600).

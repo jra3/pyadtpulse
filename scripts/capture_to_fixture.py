@@ -27,10 +27,12 @@ import json
 import base64
 import argparse
 import binascii
+import functools
 import ipaddress
 from pathlib import Path
 from dataclasses import field, dataclass
-from urllib.parse import quote, parse_qsl, quote_plus
+from urllib.parse import quote, unquote, parse_qsl, quote_plus
+from html.entities import html5
 from collections.abc import Callable, Iterable
 
 from pyadtpulse.pulse_connection_properties import PulseConnectionProperties
@@ -299,6 +301,29 @@ def load_secrets(path: Path, mapping: Mapping) -> None:
 # Detection
 
 
+# An escape that ends in a letter or digit (%3D, %253D, \u003d, \x3d) ends the
+# word before it, so a value glued to one, as in sat%3D<uuid>, still starts a
+# word. Plain \b sees no boundary there.
+_AFTER_ESCAPE = (
+    r"(?<=%[0-9A-Fa-f]{2})|(?<=%25[0-9A-Fa-f]{2})"
+    r"|(?<=\\u[0-9A-Fa-f]{4})|(?<=\\x[0-9A-Fa-f]{2})"
+)
+START = rf"(?:(?<!\w)|{_AFTER_ESCAPE})"
+
+_JS_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+
+
+def decode_text(text: str) -> str:
+    """Undo URL, HTML-entity and JSON/JavaScript escapes, nested up to four deep."""
+    for _ in range(4):
+        before = text
+        text = _JS_ESCAPE.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)), text)
+        text = html.unescape(unquote(text.replace("\\/", "/")))
+        if text == before:
+            break
+    return text
+
+
 def _in_dummy_net(value: str) -> bool:
     ip = ipaddress.ip_address(value)
     return any(
@@ -333,17 +358,19 @@ class Detector:
 DETECTORS = [
     Detector(
         "uuid",
-        re.compile(r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b"),
+        re.compile(START + r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b"),
     ),
     Detector(
         "email",
-        re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        re.compile(
+            rf"(?:(?<![\w.+-])|{_AFTER_ESCAPE})[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}}\b"
+        ),
         ignore=lambda v, b: v.lower().endswith(
             ("@example.com", "@example.org", "@example.net")
         ),
     ),
-    Detector("networkid", re.compile(r"\b\d{6}[a-z]{2}\d{6}\b")),
-    Detector("mac", re.compile(r"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b")),
+    Detector("networkid", re.compile(START + r"\d{6}[a-z]{2}\d{6}\b")),
+    Detector("mac", re.compile(START + r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b")),
     Detector(
         "ip", re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"), 0, _ignore_ip
     ),
@@ -465,28 +492,99 @@ def _b64(value: str) -> str:
     return base64.b64encode(value.encode("utf-8")).decode("ascii")
 
 
-def variants(real: str, dummy: str) -> list[tuple[str, str]]:
-    """The encodings a value may appear in, each paired with the dummy's."""
-    pairs = [
-        (real, dummy),
-        (html.escape(real), html.escape(dummy)),
-        (html.escape(real, quote=False).replace(" ", "&nbsp;"), dummy),
-        (quote(real, safe=""), quote(dummy, safe="")),
-        (quote_plus(real, safe=""), quote_plus(dummy, safe="")),
-        (json.dumps(real)[1:-1], json.dumps(dummy)[1:-1]),
-        (_b64(real), _b64(dummy)),
+_ENTITY_NAMES: dict[str, list[str]] = {}
+for _name, _char in html5.items():
+    if len(_char) == 1:
+        _ENTITY_NAMES.setdefault(_char, []).append(_name)
+
+
+def _hex(digits: str) -> str:
+    """A regex for hex digits in either case."""
+    return "".join(f"[{d.upper()}{d.lower()}]" if d.isalpha() else d for d in digits)
+
+
+def _char_forms(c: str) -> list[str]:
+    """Regexes for every way one character may be written in a page."""
+    utf8 = c.encode("utf-8")
+    o = ord(c)
+    forms = [
+        re.escape(c),
+        "".join("%" + _hex(f"{b:02X}") for b in utf8),
+        "".join("%25" + _hex(f"{b:02X}") for b in utf8),
+        f"&#0*{o};",
+        f"&#[xX]0*{_hex(f'{o:X}')};",
     ]
-    seen: set[str] = set()
-    out = []
-    for r, d in pairs:
-        if r not in seen:
-            seen.add(r)
-            out.append((r, d))
-    return out
+    forms += ["&" + re.escape(name) for name in _ENTITY_NAMES.get(c, [])]
+    if o < 0x10000:
+        forms.append(r"\\u" + _hex(f"{o:04X}"))
+    if o < 0x100:
+        forms.append(r"\\x" + _hex(f"{o:02X}"))
+    if c == " ":
+        forms += [r"\+", "&nbsp;", "\xa0"]
+    if c in "/\"'":
+        forms.append(re.escape("\\" + c))
+    return forms
+
+
+@functools.lru_cache(maxsize=8192)
+def encoded_pattern(real: str, ignore_case: bool) -> re.Pattern[str]:
+    """Match a value however a page may write it.
+
+    Each character may be raw, URL-encoded (once or twice), an HTML entity or
+    a JSON/JavaScript escape, in any mix.
+    """
+    parts = []
+    for c in real:
+        cases = {c, c.lower(), c.upper()} if ignore_case else {c}
+        forms = [f for x in sorted(cases) if len(x) == 1 for f in _char_forms(x)]
+        parts.append("(?:" + "|".join(dict.fromkeys(forms)) + ")")
+    left = START if re.match(r"\w", real) else ""
+    right = r"(?!\w)" if re.search(r"\w$", real) else ""
+    return re.compile(left + "".join(parts) + right)
+
+
+def _js_escape(dummy: str) -> str:
+    return "".join(
+        c if c.isalnum() or c in " ._-" else f"\\u{ord(c):04x}" for c in dummy
+    )
+
+
+def _html_escape(dummy: str, nbsp: bool) -> str:
+    escaped = html.escape(dummy)
+    return escaped.replace(" ", "&nbsp;") if nbsp else escaped
+
+
+# (how a match shows its encoding, how to write the dummy the same way), in order.
+_ENCODERS: list[tuple[re.Pattern[str], Callable[[str, bool, bool], str]]] = [
+    (
+        re.compile(r"%25[0-9A-Fa-f]{2}"),
+        lambda d, p, n: quote(quote(d, safe=""), safe=""),
+    ),
+    (
+        re.compile(r"%[0-9A-Fa-f]{2}"),
+        lambda d, p, n: quote_plus(d, safe="") if p else quote(d, safe=""),
+    ),
+    (re.compile(r"\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2}"), lambda d, p, n: _js_escape(d)),
+    (re.compile(r"\\"), lambda d, p, n: json.dumps(d)[1:-1].replace("/", "\\/")),
+    (
+        re.compile(r"&(?:#\d+|#[xX][0-9A-Fa-f]+|\w+);"),
+        lambda d, p, n: _html_escape(d, n),
+    ),
+]
+
+
+def encode_like(sample: str, real: str, dummy: str) -> str:
+    """The dummy, written in the encoding the real value had in sample."""
+    plus = "+" in sample and "+" not in real  # a space written as +
+    nbsp = "&nbsp;" in sample
+    for shows, encode in _ENCODERS:
+        if shows.search(sample):
+            return encode(dummy, plus, nbsp)
+    return dummy.replace(" ", "+") if plus else dummy
 
 
 def _literal_pattern(text: str, ignore_case: bool) -> re.Pattern[str]:
-    left = r"(?<!\w)" if re.match(r"\w", text) else ""
+    left = START if re.match(r"\w", text) else ""
     right = r"(?!\w)" if re.search(r"\w$", text) else ""
     return re.compile(
         left + re.escape(text) + right, re.IGNORECASE if ignore_case else 0
@@ -535,15 +633,38 @@ class Sanitizer:
             if len(real) < MIN_SECRET_LEN and real not in self.mapping.case_insensitive:
                 continue
             ci = real in self.mapping.case_insensitive
-            for r, d in variants(real, dummy):
-                pattern = _literal_pattern(r, ci and r != _b64(real))
 
-                def sub(_m: re.Match[str], kind: str = kind, d: str = d) -> str:
-                    self.report.add(kind, dummy)
-                    return d
+            def sub(
+                m: re.Match[str], kind: str = kind, real: str = real, dummy: str = dummy
+            ) -> str:
+                self.report.add(kind, dummy)
+                return encode_like(m.group(0), real, dummy)
 
-                text = pattern.sub(sub, text)
+            text = encoded_pattern(real, ci).sub(sub, text)
+
+            def sub_b64(_m: re.Match[str], kind: str = kind, dummy: str = dummy) -> str:
+                self.report.add(kind, dummy)
+                return _b64(dummy)
+
+            text = _literal_pattern(_b64(real), False).sub(sub_b64, text)
         return text
+
+    def _learn_encoded(self, text: str) -> None:
+        """Map values that only a decoded view shows (sat%3D<uuid>, x%40y.com).
+
+        The literal pass then replaces them in whatever encoding they have.
+        """
+        plain = decode_text(text)
+        if plain == text:
+            return
+        for det in DETECTORS:
+            for m in det.pattern.finditer(plain):
+                value = m.group(det.group)
+                before = plain[max(0, m.start() - 60) : m.start(det.group)]
+                if len(value) < MIN_SECRET_LEN or value in self.mapping.dummies:
+                    continue
+                if not det.ignore(value, before):
+                    self.mapping.dummy(det.kind, value)
 
     def _detectors(self, text: str) -> str:
         for det in DETECTORS:
@@ -577,7 +698,9 @@ class Sanitizer:
         """Return the text with every identifying value replaced."""
         # Detectors first, so a structured value such as an email address is
         # replaced whole before a name inside it is.
-        return self._literals(self._base64(self._detectors(text)))
+        text = self._detectors(text)
+        self._learn_encoded(text)
+        return self._literals(self._base64(text))
 
 
 def _b64_text(token: str) -> str | None:
@@ -613,56 +736,87 @@ def _mask(value: str) -> str:
     return f"'{value[:2]}...' ({len(value)} chars)"
 
 
+def _known_leaks(
+    name: str, text: str, reals: dict[str, str], mapping: Mapping
+) -> list[Leak]:
+    """Known real values in a text, in any encoding, plain or inside base64."""
+    plain = decode_text(text)
+    decoded = [
+        (m.start(), d) for m in B64_TOKEN.finditer(text) if (d := _b64_text(m.group(0)))
+    ]
+    leaks = []
+    for real, kind in reals.items():
+        ci = real in mapping.case_insensitive
+        pattern = _literal_pattern(real, ci)
+        hits = [
+            (_line(text, m.start()), "")
+            for found in (
+                encoded_pattern(real, ci),
+                _literal_pattern(_b64(real), False),
+            )
+            for m in found.finditer(text)
+        ]
+        if not hits and plain != text:  # encoded deeper than one pattern reaches
+            hits = [
+                (_line(plain, m.start()), " (encoded)") for m in pattern.finditer(plain)
+            ]
+        hits += [
+            (_line(text, pos), " inside base64")
+            for pos, d in decoded
+            if pattern.search(d)
+        ]
+        leaks += [Leak(name, line, kind, _mask(real) + note) for line, note in hits]
+    return leaks
+
+
+def _unmapped_leaks(name: str, text: str, skip: set[str]) -> list[Leak]:
+    """Real-looking values no mapping covers, in the text or its decoded copy."""
+    plain = decode_text(text)
+    views = [("", text)] + ([(" (encoded)", plain)] if plain != text else [])
+    leaks = []
+    reported: set[str] = set()
+    for note, view in views:
+        for det in DETECTORS:
+            for m in det.pattern.finditer(view):
+                value = m.group(det.group)
+                before = view[max(0, m.start() - 60) : m.start(det.group)]
+                if value in skip or value in reported or det.ignore(value, before):
+                    continue
+                reported.add(value)
+                leaks.append(
+                    Leak(
+                        name,
+                        _line(view, m.start()),
+                        f"unreplaced {det.kind}",
+                        _mask(value) + note,
+                    )
+                )
+    return leaks
+
+
+def _line(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
 def find_leaks(
     outputs: dict[str, str], mapping: Mapping, secrets: Iterable[str] = ()
 ) -> list[Leak]:
     """Find real values left in the outputs.
 
-    Looks for every value the mapping knows (and every extra secret) in each
-    encoding it may take, including inside base64 tokens, then runs the
-    detectors for anything real-looking that no mapping covers.
+    Looks for every value the mapping knows (and every extra secret) raw,
+    URL-encoded, HTML-escaped and JSON-escaped, in any mix and nested, and
+    inside base64 tokens. Then runs the detectors, on the text and on a fully
+    decoded copy of it, for anything real-looking that no mapping covers.
     """
     reals: dict[str, str] = {r: k for r, (k, _) in mapping.values.items()}
     for s in secrets:
         reals.setdefault(s, "secret")
     reals = {r: k for r, k in reals.items() if len(r) >= MIN_SECRET_LEN}
-    dummies = mapping.dummies
+    skip = mapping.dummies | set(reals)  # dummies, and reals reported above
     leaks: list[Leak] = []
     for name, text in outputs.items():
-        decoded = [
-            (m.start(), d)
-            for m in B64_TOKEN.finditer(text)
-            if (d := _b64_text(m.group(0)))
-        ]
-
-        def line_of(pos: int, text: str = text) -> int:
-            return text.count("\n", 0, pos) + 1
-
-        for real, kind in reals.items():
-            ci = real in mapping.case_insensitive
-            for r, _ in variants(real, real):
-                pattern = _literal_pattern(r, ci and r != _b64(real))
-                for m in pattern.finditer(text):
-                    leaks.append(Leak(name, line_of(m.start()), kind, _mask(real)))
-            pattern = _literal_pattern(real, ci)
-            for pos, d in decoded:
-                if pattern.search(d):
-                    leaks.append(
-                        Leak(name, line_of(pos), kind, _mask(real) + " inside base64")
-                    )
-        for det in DETECTORS:
-            for m in det.pattern.finditer(text):
-                value = m.group(det.group)
-                before = text[max(0, m.start() - 60) : m.start(det.group)]
-                if value in dummies or det.ignore(value, before):
-                    continue
-                if value in reals:
-                    continue  # already reported above
-                leaks.append(
-                    Leak(
-                        name, line_of(m.start()), f"unreplaced {det.kind}", _mask(value)
-                    )
-                )
+        leaks += _known_leaks(name, text, reals, mapping)
+        leaks += _unmapped_leaks(name, text, skip)
     return sorted(leaks, key=lambda leak: (leak.file, leak.line))
 
 
