@@ -774,22 +774,20 @@ def _unmapped_leaks(name: str, text: str, skip: set[str]) -> list[Leak]:
     plain = decode_text(text)
     views = [("", text)] + ([(" (encoded)", plain)] if plain != text else [])
     leaks = []
-    reported: set[str] = set()
-    for note, view in views:
+    reported: set[tuple[str, int]] = set()  # (value, line): the decoded copy
+    for note, view in views:  # only adds what the text itself did not show
         for det in DETECTORS:
             for m in det.pattern.finditer(view):
                 value = m.group(det.group)
+                line = _line(view, m.start())
                 before = view[max(0, m.start() - 60) : m.start(det.group)]
-                if value in skip or value in reported or det.ignore(value, before):
+                if value in skip or (value, line) in reported:
                     continue
-                reported.add(value)
+                if det.ignore(value, before):
+                    continue
+                reported.add((value, line))
                 leaks.append(
-                    Leak(
-                        name,
-                        _line(view, m.start()),
-                        f"unreplaced {det.kind}",
-                        _mask(value) + note,
-                    )
+                    Leak(name, line, f"unreplaced {det.kind}", _mask(value) + note)
                 )
     return leaks
 

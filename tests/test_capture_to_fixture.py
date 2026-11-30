@@ -683,3 +683,11 @@ def test_leak_check_finds_unmapped_values_in_any_encoding(planted: str, tmp_path
     fixture = tmp_path / "f.html"
     fixture.write_text(f"<p>{planted}</p>")
     assert ctf.main(["check", str(fixture)]) == 1
+
+
+def test_leak_check_reports_every_occurrence(tmp_path: Path):
+    """An unmapped value is reported on each line it is on, but once per line."""
+    sat = E["sat_urlenc"]
+    text = f"a={sat}\nb=sat%3D{sat}\nc={sat}\n"
+    leaks = ctf.find_leaks({"f": text}, ctf.Mapping())
+    assert [leak.line for leak in leaks] == [1, 2, 3]
