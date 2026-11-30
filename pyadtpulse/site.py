@@ -11,6 +11,7 @@ from typeguard import typechecked
 
 from .util import make_etree, remove_prefix, parse_pulse_datetime
 from .const import (
+    ADT_LOGIN_URI,
     ADT_DEVICE_URI,
     ADT_SYSTEM_URI,
     ADT_GATEWAY_URI,
@@ -18,13 +19,16 @@ from .const import (
     ADT_GATEWAY_STRING,
 )
 from .exceptions import (
+    PulseNotLoggedInError,
     PulseGatewayOfflineError,
     PulseClientConnectionError,
     PulseServerConnectionError,
     PulseServiceTemporarilyUnavailableError,
 )
+from .alarm_panel import ALARM_POSSIBLE_STATUS_MAP
 from .site_properties import ADTPulseSiteProperties
 from .pulse_connection import PulseConnection
+from .pulse_connection_properties import PulseConnectionProperties
 
 LOG = logging.getLogger(__name__)
 
@@ -37,6 +41,12 @@ SECURITY_PANEL_NAME = "Security Panel"
 LOGIN_HISTORY_HOURS = 168
 CHANGE_HISTORY_HOURS = 1
 HISTORY_ZONE_RE = re.compile(r"\(Zone (\d+)\)")
+HISTORY_CHANGED_BY_RE = re.compile(r"\bby (.+?)\.?$")
+# Updates after an arm state change that may read history again while ADT
+# hasn't written the change there yet
+PANEL_HISTORY_TRIES = 3
+# Alarm statuses a change is recorded for; arming and disarming are on the way
+SETTLED_STATUSES = {status for status, _ in ALARM_POSSIBLE_STATUS_MAP.values()}
 
 
 def _parse_zone_history(tree: html.HtmlElement) -> dict[int, datetime]:
@@ -72,10 +82,63 @@ def _parse_zone_history(tree: html.HtmlElement) -> dict[int, datetime]:
     return events
 
 
+def _parse_panel_history(
+    tree: html.HtmlElement,
+) -> tuple[str, str | None, datetime] | None:
+    """
+    Find the newest arm or disarm of the security panel on the history page.
+
+    Rows look like "Today 7:07 AM | Security Panel Disarmed by Master access
+    code 2." Failed attempts ("Armed Away by hass - FAILED. Bypass Not
+    Enabled.") changed nothing and are skipped.
+
+    Args:
+        tree (html.HtmlElement): the parsed history page
+
+    Returns:
+        tuple[str, str | None, datetime] | None: the alarm status the change
+            set, who made it (None if the row names nobody) and when, or None
+            if the page has no arm or disarm
+
+    """
+    newest: tuple[str, str | None, datetime] | None = None
+    for row in tree.iterfind(".//table[@id='myTable']//tr"):
+        stamp = row.find(".//span[@class='p_timestampText']")
+        detail = row.find("td")
+        if stamp is None or detail is None:
+            continue
+        text = " ".join(detail.text_content().split())
+        if not text.startswith(SECURITY_PANEL_NAME) or " - FAILED" in text:
+            continue
+        text = text[len(SECURITY_PANEL_NAME) :].strip()
+        status = next(
+            (
+                statuses[0]
+                for label, statuses in ALARM_POSSIBLE_STATUS_MAP.items()
+                if text.startswith(label)
+            ),
+            None,
+        )
+        if status is None:
+            continue
+        try:
+            when = parse_pulse_datetime(stamp.text_content())
+        except ValueError:
+            LOG.debug("Skipping history row with time %r", stamp.text_content())
+            continue
+        if newest is None or when > newest[2]:
+            match = HISTORY_CHANGED_BY_RE.search(text)
+            newest = (status, match.group(1) if match else None, when)
+    return newest
+
+
 class ADTPulseSite(ADTPulseSiteProperties):
     """Represents an individual ADT Pulse site."""
 
     __slots__ = (
+        "_last_settled_status",
+        "_panel_history_hours",
+        "_panel_history_tries",
         "_pulse_connection",
         "_tripped_zones",
         "_trouble_zones",
@@ -100,6 +163,11 @@ class ADTPulseSite(ADTPulseSiteProperties):
         # zones the orb updated without a last event time, mapped to the
         # hours of history to read for them
         self._zones_without_activity: dict[int, int] = {}
+        # hours of history to read for who last armed or disarmed (0: none),
+        # and how many more updates may read it before giving up
+        self._panel_history_hours = 0
+        self._panel_history_tries = 0
+        self._last_settled_status: str | None = None
 
     @typechecked
     async def async_arm_home(self, force_arm: bool = False) -> bool:
@@ -537,25 +605,77 @@ class ADTPulseSite(ADTPulseSiteProperties):
             LOG.debug("Updated zones in %f seconds", time() - start_time)
         return retval
 
+    @typechecked
+    def update_alarm_from_etree(self, tree: html.HtmlElement) -> None:
+        """
+        Update the alarm status from a summary or orb page.
+
+        Also notes when the history page should be read for who changed it:
+        the past week at login, then the past hour after each arm state change.
+
+        Args:
+            tree (html.HtmlElement): the parsed summary or orb page
+
+        """
+        self.alarm_control_panel.update_alarm_from_etree(tree)
+        status = self.alarm_control_panel.status
+        if status not in SETTLED_STATUSES or status == self._last_settled_status:
+            return
+        if self._last_settled_status is None:
+            # a week is all the history page offers; read it once
+            self._panel_history_hours = LOGIN_HISTORY_HOURS
+            self._panel_history_tries = 1
+        else:
+            # whoever made the previous change didn't make this one
+            self.alarm_control_panel.set_last_change(None, None)
+            self._panel_history_hours = max(
+                self._panel_history_hours, CHANGE_HISTORY_HOURS
+            )
+            self._panel_history_tries = PANEL_HISTORY_TRIES
+        self._last_settled_status = status
+
     async def async_update_zone_activity(self) -> set[int]:
         """
-        Read last activity times the orb left out from the history page.
+        Read zone activity times and the last arm or disarm from the history page.
 
-        Pulse 30 and later no longer put each zone's last event time in the
-        orb, so update_zone_from_etree leaves those zones' times as they were.
-        This fetches the history page once, for the past week if any of them
-        were parsed at login and the past hour otherwise, and sets each zone's
-        time to its newest event there. Zones with no event in that period
-        keep their time. If the page can't be fetched, the zones wait for the
-        next call.
+        Kept under its old name; see async_update_from_history.
 
         Returns:
             set[int]: the zones whose last activity time changed
 
         """
-        if not self._zones_without_activity:
+        return await self.async_update_from_history()
+
+    async def async_update_from_history(self) -> set[int]:
+        """
+        Read what the orb leaves out from the history page, in one request.
+
+        Pulse 30 and later no longer put each zone's last event time in the
+        orb, so update_zone_from_etree leaves those zones' times as they were.
+        Neither page says who armed or disarmed the system. This fetches the
+        history page once, for the past week at login and the past hour after
+        that, and only when there's something to read:
+
+        - each zone the orb left without a time gets the time of its newest
+          event there; zones with no event in that period keep their time.
+        - after an arm state change, the alarm panel's changed_by and
+          changed_at come from the newest arm or disarm, once that row
+          matches the current state; until then they're None. ADT may write
+          the row after the orb shows the change, so a mismatch is read
+          again on the next few updates.
+
+        If the page can't be fetched, everything waits for the next call.
+
+        Returns:
+            set[int]: the zones whose last activity time changed
+
+        Raises:
+            PulseNotLoggedInError: if Pulse answers with its sign-in page
+
+        """
+        hours = max([self._panel_history_hours, *self._zones_without_activity.values()])
+        if not hours:
             return set()
-        hours = max(self._zones_without_activity.values())
         try:
             code, text, url = await self._pulse_connection.async_query(
                 ADT_HISTORY_URI,
@@ -566,16 +686,25 @@ class ADTPulseSite(ADTPulseSiteProperties):
             PulseServerConnectionError,
             PulseServiceTemporarilyUnavailableError,
         ) as ex:
-            LOG.warning("Could not fetch zone history from ADT Pulse: %s", ex)
+            LOG.warning("Could not fetch history from ADT Pulse: %s", ex)
             return set()
+        landed = PulseConnectionProperties.split_versioned_url(str(url))[1]
+        if url is not None and landed.startswith(ADT_LOGIN_URI):
+            raise PulseNotLoggedInError()
         tree = make_etree(
             code,
             text,
             url,
             logging.WARNING,
-            "Failed loading zone history from ADT Pulse service",
+            "Failed loading history from ADT Pulse service",
         )
-        if tree is None:
+        if tree is None or tree.find(".//table[@id='myTable']") is None:
+            if tree is not None:
+                LOG.warning("ADT Pulse history page has no event table: %s", url)
+            return set()
+        if self._panel_history_hours:
+            self._update_last_change(_parse_panel_history(tree))
+        if not self._zones_without_activity:
             return set()
         events = _parse_zone_history(tree)
         updated: set[int] = set()
@@ -594,3 +723,20 @@ class ADTPulseSite(ADTPulseSiteProperties):
         )
         self._zones_without_activity.clear()
         return updated
+
+    def _update_last_change(
+        self, event: tuple[str, str | None, datetime] | None
+    ) -> None:
+        """Record the newest arm or disarm if it matches the current state."""
+        panel = self.alarm_control_panel
+        if event is not None and event[0] == panel.status:
+            panel.set_last_change(event[1], int(event[2].timestamp()))
+            LOG.debug("Alarm last changed by %s at %s", event[1], event[2])
+            self._panel_history_hours = 0
+            return
+        self._panel_history_tries -= 1
+        if self._panel_history_tries <= 0:
+            LOG.debug("No arm or disarm in history matches status %s", panel.status)
+            self._panel_history_hours = 0
+        else:
+            self._panel_history_hours = CHANGE_HISTORY_HOURS

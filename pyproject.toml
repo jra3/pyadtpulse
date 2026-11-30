@@ -132,6 +132,9 @@ section-order = [
 convention = "google"
 
 [tool.pytest.ini_options]
+markers = [
+    "own_history: the test serves its own history page instead of conftest's",
+]
 filterwarnings = [
     "ignore:Failed to get GPU count using pynvml:RuntimeWarning:pytest_isolate.plugin",
 ]
