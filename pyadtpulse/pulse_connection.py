@@ -115,7 +115,8 @@ class PulseConnection(PulseQueryManager):
             PulseServerConnectionError: if login fails due to server error
             PulseAccountLockedError: if login fails due to account locked
             PulseMFARequiredError: if login fails due to MFA required
-            PulseNotLoggedInError: if login fails due to not logged in
+            PulseNotLoggedInError: if the response is the sign-in page without
+                a credential error
 
         """
 
@@ -140,8 +141,8 @@ class PulseConnection(PulseQueryManager):
                     path=".//div[@id='warnMsgContents']",
                     namespaces=None,
                 )
-                if error is not None:
-                    error_text = error.text_content()
+                error_text = error.text_content().strip() if error is not None else ""
+                if error_text:
                     LOG.error("Error logging into pulse: %s", error_text)
                     if "Try again in" in error_text:
                         if (retry_after := extract_seconds_from_string(error_text)) > 0:
@@ -154,7 +155,12 @@ class PulseConnection(PulseQueryManager):
                     elif "sign in unsuccessful" in error_text.lower():
                         raise PulseAuthenticationError()
                 else:
-                    LOG.error("Unknown error logging into pulse: no message given")
+                    # The plain sign-in page has an empty warning, while the
+                    # recorded rejected and locked sign-ins carry text. A
+                    # bounce with no message (seen as signin.jsp?e=n after a
+                    # restart, where the same credentials then worked) is
+                    # treated as a lost session, not wrong credentials.
+                    LOG.warning("Pulse returned the sign-in page with no message")
                     raise PulseNotLoggedInError()
             elif response_uri == ADT_MFA_FAIL_URI:
                 self._mfa_challenge = PulseMFAChallenge.from_page(response[1])
@@ -238,8 +244,9 @@ class PulseConnection(PulseQueryManager):
                 requests or server is temporarily unavailable
             PulseAccountLockedError: if login fails due to account locked
             PulseMFARequiredError: if login fails due to MFA required
-            PulseNotLoggedInError: if login fails due to not logged in
-                (which is probably an internal error)
+            PulseNotLoggedInError: if Pulse bounces the login back to the
+                sign-in page without a credential error; logging in again
+                may work
 
         """
         # Check and set the flag with no await in between, so a second caller

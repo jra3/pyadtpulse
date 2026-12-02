@@ -610,3 +610,65 @@ async def test_logout_closes_session_when_query_fails(mock_server_down, mock_sle
     session = pc._connection_properties.session
     await pc.async_do_logout_query()
     assert session.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["", "   \n  "])
+async def test_empty_sign_in_warning_is_not_logged_in(get_mocked_url, message):
+    """A sign-in page with an empty warning is not a credential failure."""
+    pc = setup_pulse_connection()
+    with pytest.raises(PulseNotLoggedInError):
+        pc.check_login_errors(
+            (200, _signin_page(message), URL(get_mocked_url(ADT_LOGIN_URI)))
+        )
+
+
+@pytest.mark.asyncio
+async def test_unrecognized_sign_in_warning_is_authentication_error(get_mocked_url):
+    """An unknown non-empty warning still counts as a credential failure."""
+    pc = setup_pulse_connection()
+    with pytest.raises(PulseAuthenticationError):
+        pc.check_login_errors(
+            (
+                200,
+                _signin_page("Something new went wrong."),
+                URL(get_mocked_url(ADT_LOGIN_URI)),
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_login_bounced_to_sign_in_with_empty_warning(
+    mocked_server_responses, get_mocked_url, read_file
+):
+    """
+    Reproduce a login bounced to signin.jsp?e=n with an empty warning.
+
+    Seen right after a Home Assistant restart: Pulse redirected the login to
+    a sign-in page with nothing in warnMsgContents, and a login moments later
+    worked with the same credentials and no MFA. This is a session problem,
+    not bad credentials, so it must not ask the user to sign in again.
+    """
+    pc = setup_pulse_connection()
+    signin = _other_version_url(f"{ADT_LOGIN_URI}?e=n&partner=adt")
+    add_custom_response(
+        mocked_server_responses,
+        read_file,
+        get_mocked_url(ADT_LOGIN_URI),
+        method="POST",
+        status=303,
+        headers={"Location": signin},
+    )
+    add_custom_response(
+        mocked_server_responses,
+        read_file,
+        signin,
+        file_name="signin.html",
+    )
+    try:
+        with pytest.raises(PulseNotLoggedInError):
+            await pc.async_do_login_query()
+        assert not pc.is_connected
+        assert not pc.login_in_progress
+    finally:
+        await pc.async_quick_logout()
