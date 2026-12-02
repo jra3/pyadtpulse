@@ -740,18 +740,43 @@ async def test_sync_check_disconnect(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bounce_page",
+    [
+        LoginType.NOT_SIGNED_IN.value,
+        # the sign-in page with an empty warning, as Pulse sent after a restart
+        "signin.html",
+    ],
+)
 async def test_sync_check_relogin(
     adt_pulse_instance: tuple[PyADTPulseAsync, Any],
     get_mocked_url: Callable[..., str],
     read_file: Callable[..., str],
+    bounce_page: str,
+    mocker,
 ):
     """Test the sync check after relogin."""
     p, responses = adt_pulse_instance
     p.site.gateway.poll_interval = FAST_POLL_INTERVAL
     pa: PulseAuthenticationProperties = p._authentication_properties
     login_time = pa.last_login_time
-    # fail redirect
-    add_signin(LoginType.NOT_SIGNED_IN, responses, get_mocked_url, read_file)
+    login_backoff = p._pulse_connection.login_backoff
+    increments = mocker.spy(PulseBackoff, "increment_backoff")
+    # the sync check is redirected to the sign-in page
+    add_custom_response(
+        responses, read_file, get_mocked_url(ADT_LOGIN_URI), file_name=bounce_page
+    )
+    # the first relogin is bounced to the same page
+    bounce = get_mocked_url(f"{ADT_LOGIN_URI}?e=n&partner=adt")
+    add_custom_response(
+        responses,
+        read_file,
+        get_mocked_url(ADT_LOGIN_URI),
+        method="POST",
+        status=303,
+        headers={"Location": bounce},
+    )
+    add_custom_response(responses, read_file, bounce, file_name=bounce_page)
     # successful login afterward
     add_signin(LoginType.SUCCESS, responses, get_mocked_url, read_file)
     add_logout(responses, get_mocked_url, read_file)
@@ -775,8 +800,9 @@ async def test_sync_check_relogin(
     logins = count_requests(responses, "POST", ADT_LOGIN_URI)
 
     await asyncio.wait_for(p.async_wait_for_update(), 5)
-    # one rejected login (retried), then the successful one
+    # one bounced login, which backs off and retries, then the successful one
     assert count_requests(responses, "POST", ADT_LOGIN_URI) == logins + 2
+    assert [c.args[0] for c in increments.call_args_list] == [login_backoff]
     assert p._authentication_properties.last_login_time >= login_time
     assert p._pulse_connection_status.authenticated_flag.is_set()
     assert p._update_exception is None
