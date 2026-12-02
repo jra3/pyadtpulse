@@ -665,7 +665,10 @@ async def test_login_bounced_to_sign_in_with_empty_warning(
         signin,
         file_name="signin.html",
     )
-    with pytest.raises(PulseNotLoggedInError):
-        await pc.async_do_login_query()
-    assert not pc.is_connected
-    assert not pc.login_in_progress
+    try:
+        with pytest.raises(PulseNotLoggedInError):
+            await pc.async_do_login_query()
+        assert not pc.is_connected
+        assert not pc.login_in_progress
+    finally:
+        await pc.async_quick_logout()

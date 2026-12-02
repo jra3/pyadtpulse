@@ -246,7 +246,7 @@ class PulseConnection(PulseQueryManager):
             PulseMFARequiredError: if login fails due to MFA required
             PulseNotLoggedInError: if Pulse bounces the login back to the
                 sign-in page without a credential error; logging in again
-                usually works
+                may work
 
         """
         # Check and set the flag with no await in between, so a second caller
